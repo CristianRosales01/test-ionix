@@ -1,0 +1,55 @@
+### Go
+# Binaries for programs and plugins
+/bin/
+/build/
+/dist/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Go workspace file
+go.work
+
+### Dependency directories
+vendor/
+
+### Environment
+.env
+.env.*
+
+### Editor directories and files
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+### Docker
+docker-compose.override.yml
+docker-compose.*.local.yml
+
+### Logs and temporary files
+*.log
+*.tmp
+*.swp
+*.pid
+
+### Test and coverage
+coverage.out
+testdata/
+*_testcache
+
+### OS generated files
+ehthumbs.db
+Icon
+
+### Misc
+.cache/
+.terraform/
+.terraform.lock.hcl
+
+# Local build artifact created by our Dockerfile
+/app/task-service
