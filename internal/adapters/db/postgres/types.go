@@ -8,53 +8,81 @@ import (
 	"gov.cl/task-service/internal/core/domain"
 )
 
-type userRow struct {
-	ID                 uuid.UUID   `db:"id"`
-	Username           string      `db:"username"`
-	FullName           string      `db:"full_name"`
-	PasswordHash       string      `db:"password_hash"`
-	MustChangePassword bool        `db:"must_change_password"`
-	Active             bool        `db:"active"`
-	Role               domain.Role `db:"code"`
+// userWithRole is a DTO to scan user rows joined with role code
+type userWithRole struct {
+	ID                 uuid.UUID   `gorm:"column:id"`
+	Username           string      `gorm:"column:username"`
+	FullName           string      `gorm:"column:full_name"`
+	PasswordHash       string      `gorm:"column:password_hash"`
+	MustChangePassword bool        `gorm:"column:must_change_password"`
+	Active             bool        `gorm:"column:active"`
+	Role               domain.Role `gorm:"column:code"`
 }
 
-type taskRow struct {
-	ID          uuid.UUID         `db:"id"`
-	Title       string            `db:"title"`
-	Description string            `db:"description"`
-	DueDate     time.Time         `db:"due_date"`
-	Status      domain.TaskStatus `db:"status"`
-	AssignedTo  uuid.UUID         `db:"user_id"`
-	CreatedBy   uuid.UUID         `db:"created_by"`
-	CreatedAt   time.Time         `db:"created_at"`
-	UpdatedAt   time.Time         `db:"updated_at"`
+// taskWithAssigned is used to scan joined task + assigned user results
+type taskWithAssigned struct {
+	ID          uuid.UUID         `gorm:"column:id"`
+	Title       string            `gorm:"column:title"`
+	Description string            `gorm:"column:description"`
+	DueDate     time.Time         `gorm:"column:due_date"`
+	Status      domain.TaskStatus `gorm:"column:status"`
+	AssignedTo  uuid.UUID         `gorm:"column:user_id"`
+	CreatedBy   uuid.UUID         `gorm:"column:created_by"`
+	CreatedAt   time.Time         `gorm:"column:created_at"`
+	UpdatedAt   time.Time         `gorm:"column:updated_at"`
 }
 
-type createdUserRow struct {
-	ID     uuid.UUID `db:"id"`
-	Active bool      `db:"active"`
+// GORM models for use by the Postgres adapter
+type userModel struct {
+	ID                 uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey;column:id"`
+	Username           string    `gorm:"column:username"`
+	FullName           string    `gorm:"column:full_name"`
+	PasswordHash       string    `gorm:"column:password_hash"`
+	MustChangePassword bool      `gorm:"column:must_change_password"`
+	Active             bool      `gorm:"column:active"`
+	CreatedAt          time.Time `gorm:"column:created_at"`
+	UpdatedAt          time.Time `gorm:"column:updated_at"`
 }
 
-type createdTaskRow struct {
-	ID        uuid.UUID         `db:"id"`
-	Status    domain.TaskStatus `db:"status"`
-	CreatedAt time.Time         `db:"created_at"`
-	UpdatedAt time.Time         `db:"updated_at"`
+type roleModel struct {
+	ID   uuid.UUID `gorm:"type:uuid;column:id"`
+	Code string    `gorm:"column:code"`
 }
 
-type updatedAtRow struct {
-	UpdatedAt time.Time `db:"updated_at"`
+type userRoleModel struct {
+	UserID uuid.UUID `gorm:"type:uuid;column:user_id"`
+	RoleID uuid.UUID `gorm:"type:uuid;column:role_id"`
 }
 
-type commentRow struct {
-	ID        uuid.UUID `db:"id"`
-	TaskID    uuid.UUID `db:"task_id"`
-	UserID    uuid.UUID `db:"user_id"`
-	Comment   string    `db:"comment"`
-	CreatedAt time.Time `db:"created_at"`
+type taskModel struct {
+	ID          uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey;column:id"`
+	Title       string    `gorm:"column:title"`
+	Description string    `gorm:"column:description"`
+	DueDate     time.Time `gorm:"column:due_date"`
+	Status      string    `gorm:"column:status"`
+	CreatedBy   uuid.UUID `gorm:"type:uuid;column:created_by"`
+	CreatedAt   time.Time `gorm:"column:created_at"`
+	UpdatedAt   time.Time `gorm:"column:updated_at"`
 }
 
-type createdCommentRow struct {
-	ID        uuid.UUID `db:"id"`
-	CreatedAt time.Time `db:"created_at"`
+type userTaskModel struct {
+	UserID     uuid.UUID `gorm:"type:uuid;column:user_id"`
+	TaskID     uuid.UUID `gorm:"type:uuid;column:task_id"`
+	AssignedBy uuid.UUID `gorm:"type:uuid;column:assigned_by"`
+}
+
+type sessionModel struct {
+	ID        uuid.UUID  `gorm:"type:uuid;default:gen_random_uuid();primaryKey;column:id"`
+	UserID    uuid.UUID  `gorm:"type:uuid;column:user_id"`
+	TokenHash string     `gorm:"column:token_hash"`
+	ExpiresAt time.Time  `gorm:"column:expires_at"`
+	RevokedAt *time.Time `gorm:"column:revoked_at"`
+}
+
+type taskCommentModel struct {
+	ID        uuid.UUID `gorm:"type:uuid;default:gen_random_uuid();primaryKey;column:id"`
+	TaskID    uuid.UUID `gorm:"type:uuid;column:task_id"`
+	UserID    uuid.UUID `gorm:"type:uuid;column:user_id"`
+	Comment   string    `gorm:"column:comment"`
+	CreatedAt time.Time `gorm:"column:created_at"`
 }

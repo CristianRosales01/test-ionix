@@ -8,26 +8,26 @@ import (
 	"gov.cl/task-service/internal/core/domain"
 	"gov.cl/task-service/internal/ports"
 
-	"github.com/georgysavva/scany/pgxscan"
 	"github.com/google/uuid"
 	"github.com/jackc/pgconn"
-	"github.com/jackc/pgx/v4"
-	"github.com/jackc/pgx/v4/pgxpool"
+	"gorm.io/gorm"
 )
 
 type PostgresRepository struct {
-	db *pgxpool.Pool
+	db *gorm.DB
 }
 
-func NewPostgresRepository(db *pgxpool.Pool) *PostgresRepository {
+func NewPostgresRepository(db *gorm.DB) *PostgresRepository {
 	return &PostgresRepository{db: db}
 }
+
+// GORM models moved to types.go
 
 func mapPostgresError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return ports.ErrNotFound
 	}
 	var pgErr *pgconn.PgError
@@ -37,17 +37,14 @@ func mapPostgresError(err error) error {
 	return err
 }
 
-const userSelect = `
-SELECT u.id, u.username, u.full_name, u.password_hash,
-       u.must_change_password, u.active, r.code
-FROM users u
-JOIN user_roles ur ON ur.user_id = u.id
-JOIN roles r ON r.id = ur.role_id`
-
 func (r *PostgresRepository) scanUser(ctx context.Context, query string, args ...any) (domain.User, error) {
-	var rows []userRow
-
-	if err := pgxscan.Select(ctx, r.db, &rows, query, args...); err != nil {
+	var rows []userWithRole
+	// Use GORM query builder with joins instead of raw SQL execution
+	dbq := r.db.WithContext(ctx).Table("users u").Select("u.id, u.username, u.full_name, u.password_hash, u.must_change_password, u.active, r.code as code").Joins("JOIN user_roles ur ON ur.user_id = u.id").Joins("JOIN roles r ON r.id = ur.role_id")
+	if query != "" {
+		dbq = dbq.Where(query, args...)
+	}
+	if err := dbq.Scan(&rows).Error; err != nil {
 		return domain.User{}, mapPostgresError(err)
 	}
 	if len(rows) == 0 {
@@ -70,50 +67,51 @@ func (r *PostgresRepository) scanUser(ctx context.Context, query string, args ..
 }
 
 func (r *PostgresRepository) FindUserByUsername(ctx context.Context, username string) (domain.User, error) {
-	return r.scanUser(ctx, userSelect+" WHERE lower(u.username) = lower($1)", username)
+	return r.scanUser(ctx, "lower(u.username) = lower(?)", username)
 }
 
 func (r *PostgresRepository) FindUserByID(ctx context.Context, id uuid.UUID) (domain.User, error) {
-	return r.scanUser(ctx, userSelect+" WHERE u.id = $1", id)
+	return r.scanUser(ctx, "u.id = ?", id)
 }
 
 func (r *PostgresRepository) CreateUser(ctx context.Context, user domain.User, roles []domain.Role) (domain.User, error) {
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return domain.User{}, err
+	tx := r.db.WithContext(ctx).Begin()
+	if tx.Error != nil {
+		return domain.User{}, tx.Error
 	}
-	defer tx.Rollback(ctx)
+	defer func() {
+		if r := recover(); r != nil {
+			tx.Rollback()
+		}
+	}()
 
-	var created createdUserRow
-	if err := pgxscan.Get(ctx, tx, &created, `
-        INSERT INTO users(username, full_name, password_hash, must_change_password)
-        VALUES($1, $2, $3, TRUE)
-        RETURNING id, active`,
-		user.Username,
-		user.FullName,
-		user.PasswordHash,
-	); err != nil {
+	um := userModel{
+		Username:           user.Username,
+		FullName:           user.FullName,
+		PasswordHash:       user.PasswordHash,
+		MustChangePassword: true,
+	}
+	if err := tx.Create(&um).Error; err != nil {
+		tx.Rollback()
 		return domain.User{}, mapPostgresError(err)
 	}
-	user.ID = created.ID
-	user.Active = created.Active
+	user.ID = um.ID
+	user.Active = um.Active
 
 	for _, role := range roles {
-		tag, err := tx.Exec(ctx, `
-            INSERT INTO user_roles(user_id, role_id)
-            SELECT $1, id FROM roles WHERE code = $2`,
-			user.ID,
-			role,
-		)
-		if err != nil {
-			return domain.User{}, mapPostgresError(err)
-		}
-		if tag.RowsAffected() != 1 {
+		var rm roleModel
+		if err := tx.Where("code = ?", role).First(&rm).Error; err != nil {
+			tx.Rollback()
 			return domain.User{}, ports.ErrNotFound
+		}
+		urm := userRoleModel{UserID: user.ID, RoleID: rm.ID}
+		if err := tx.Create(&urm).Error; err != nil {
+			tx.Rollback()
+			return domain.User{}, mapPostgresError(err)
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := tx.Commit().Error; err != nil {
 		return domain.User{}, err
 	}
 
@@ -123,36 +121,26 @@ func (r *PostgresRepository) CreateUser(ctx context.Context, user domain.User, r
 }
 
 func (r *PostgresRepository) UpdateUserPassword(ctx context.Context, id uuid.UUID, passwordHash string) error {
-	tag, err := r.db.Exec(ctx, `
-        UPDATE users
-        SET password_hash = $2,
-            must_change_password = FALSE,
-            updated_at = now()
-        WHERE id = $1 AND active`,
-		id,
-		passwordHash,
-	)
-	if err != nil {
-		return err
+	res := r.db.WithContext(ctx).Model(&userModel{}).Where("id = ? AND active", id).Updates(map[string]any{
+		"password_hash":        passwordHash,
+		"must_change_password": false,
+		"updated_at":           gorm.Expr("now()"),
+	})
+	if res.Error != nil {
+		return res.Error
 	}
-	if tag.RowsAffected() != 1 {
+	if res.RowsAffected == 0 {
 		return ports.ErrNotFound
 	}
 	return nil
 }
 
 func (r *PostgresRepository) UserHasRole(ctx context.Context, id uuid.UUID, role domain.Role) (bool, error) {
-	var exists bool
-	if err := pgxscan.Get(ctx, r.db, &exists, `
-        SELECT EXISTS(
-            SELECT 1
-            FROM user_roles ur
-            JOIN roles r ON r.id = ur.role_id
-            WHERE ur.user_id = $1 AND r.code = $2
-        )`, id, role); err != nil {
+	var count int64
+	if err := r.db.WithContext(ctx).Table("user_roles ur").Joins("JOIN roles r ON r.id = ur.role_id").Where("ur.user_id = ? AND r.code = ?", id, role).Count(&count).Error; err != nil {
 		return false, err
 	}
-	return exists, nil
+	return count > 0, nil
 }
 
 func (r *PostgresRepository) CreateSession(
@@ -161,15 +149,15 @@ func (r *PostgresRepository) CreateSession(
 	tokenHash string,
 	expiresAt time.Time,
 ) error {
-	_, err := r.db.Exec(ctx, `
-        INSERT INTO sessions(id, user_id, token_hash, expires_at)
-        VALUES($1, $2, $3, $4)`,
+	res := r.db.WithContext(ctx).Exec(`
+		INSERT INTO sessions(id, user_id, token_hash, expires_at)
+		VALUES(?, ?, ?, ?)`,
 		id,
 		userID,
 		tokenHash,
 		expiresAt,
 	)
-	return err
+	return res.Error
 }
 
 func (r *PostgresRepository) IsSessionActive(
@@ -178,19 +166,11 @@ func (r *PostgresRepository) IsSessionActive(
 	tokenHash string,
 	now time.Time,
 ) (bool, error) {
-	var exists bool
-	if err := pgxscan.Get(ctx, r.db, &exists, `
-        SELECT EXISTS(
-            SELECT 1
-            FROM sessions
-            WHERE id = $1
-              AND token_hash = $2
-              AND revoked_at IS NULL
-              AND expires_at > $3
-        )`, id, tokenHash, now); err != nil {
+	var count int64
+	if err := r.db.WithContext(ctx).Table("sessions").Where("id = ? AND token_hash = ? AND revoked_at IS NULL AND expires_at > ?", id, tokenHash, now).Count(&count).Error; err != nil {
 		return false, err
 	}
-	return exists, nil
+	return count > 0, nil
 }
 
 func (r *PostgresRepository) RevokeSession(
@@ -198,20 +178,20 @@ func (r *PostgresRepository) RevokeSession(
 	id, userID uuid.UUID,
 	now time.Time,
 ) error {
-	tag, err := r.db.Exec(ctx, `
-        UPDATE sessions
-        SET revoked_at = $3
-        WHERE id = $1
-          AND user_id = $2
-          AND revoked_at IS NULL`,
+	res := r.db.WithContext(ctx).Exec(`
+		UPDATE sessions
+		SET revoked_at = ?
+		WHERE id = ?
+		  AND user_id = ?
+		  AND revoked_at IS NULL`,
+		now,
 		id,
 		userID,
-		now,
 	)
-	if err != nil {
-		return err
+	if res.Error != nil {
+		return res.Error
 	}
-	if tag.RowsAffected() != 1 {
+	if res.RowsAffected == 0 {
 		return ports.ErrNotFound
 	}
 	return nil
@@ -219,7 +199,7 @@ func (r *PostgresRepository) RevokeSession(
 
 const taskSelect = `
 SELECT t.id, t.title, t.description, t.due_date, t.status,
-       ut.user_id, t.created_by, t.created_at, t.updated_at
+	   ut.user_id, t.created_by, t.created_at, t.updated_at
 FROM tasks t
 JOIN user_tasks ut ON ut.task_id = t.id`
 
@@ -228,41 +208,37 @@ func (r *PostgresRepository) CreateTask(
 	task domain.Task,
 	executorID, assignedBy uuid.UUID,
 ) (domain.Task, error) {
-	tx, err := r.db.Begin(ctx)
-	if err != nil {
-		return domain.Task{}, err
+	tx := r.db.WithContext(ctx).Begin()
+	if tx.Error != nil {
+		return domain.Task{}, tx.Error
 	}
-	defer tx.Rollback(ctx)
-
-	var createdTask createdTaskRow
-	if err := pgxscan.Get(ctx, tx, &createdTask, `
-        INSERT INTO tasks(title, description, due_date, created_by)
-        VALUES($1, $2, $3, $4)
-        RETURNING id, status, created_at, updated_at`,
-		task.Title,
-		task.Description,
-		task.DueDate,
-		task.CreatedBy,
-	); err != nil {
+	defer func() {
+		if r := recover(); r != nil {
+			tx.Rollback()
+		}
+	}()
+	tm := taskModel{
+		Title:       task.Title,
+		Description: task.Description,
+		DueDate:     task.DueDate,
+		CreatedBy:   task.CreatedBy,
+	}
+	if err := tx.Create(&tm).Error; err != nil {
+		tx.Rollback()
 		return domain.Task{}, mapPostgresError(err)
 	}
-	task.ID = createdTask.ID
-	task.Status = createdTask.Status
-	task.CreatedAt = createdTask.CreatedAt
-	task.UpdatedAt = createdTask.UpdatedAt
+	task.ID = tm.ID
+	task.Status = domain.TaskStatus(tm.Status)
+	task.CreatedAt = tm.CreatedAt
+	task.UpdatedAt = tm.UpdatedAt
 
-	_, err = tx.Exec(ctx, `
-        INSERT INTO user_tasks(user_id, task_id, assigned_by)
-        VALUES($1, $2, $3)`,
-		executorID,
-		task.ID,
-		assignedBy,
-	)
-	if err != nil {
+	ut := userTaskModel{UserID: executorID, TaskID: task.ID, AssignedBy: assignedBy}
+	if err := tx.Create(&ut).Error; err != nil {
+		tx.Rollback()
 		return domain.Task{}, mapPostgresError(err)
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := tx.Commit().Error; err != nil {
 		return domain.Task{}, err
 	}
 
@@ -271,12 +247,14 @@ func (r *PostgresRepository) CreateTask(
 }
 
 func (r *PostgresRepository) FindTaskByID(ctx context.Context, id uuid.UUID) (domain.Task, error) {
-	var row taskRow
-
-	if err := pgxscan.Get(ctx, r.db, &row, taskSelect+" WHERE t.id = $1", id); err != nil {
+	var row taskWithAssigned
+	dbq := r.db.WithContext(ctx).Table("tasks t").Select("t.id, t.title, t.description, t.due_date, t.status, ut.user_id, t.created_by, t.created_at, t.updated_at").Joins("JOIN user_tasks ut ON ut.task_id = t.id").Where("t.id = ?", id)
+	if err := dbq.Scan(&row).Error; err != nil {
 		return domain.Task{}, mapPostgresError(err)
 	}
-
+	if row.ID == uuid.Nil {
+		return domain.Task{}, ports.ErrNotFound
+	}
 	task := domain.Task{
 		ID:          row.ID,
 		Title:       row.Title,
@@ -292,12 +270,15 @@ func (r *PostgresRepository) FindTaskByID(ctx context.Context, id uuid.UUID) (do
 }
 
 func (r *PostgresRepository) listTasks(ctx context.Context, query string, args ...any) ([]domain.Task, error) {
-	var rows []taskRow
-
-	if err := pgxscan.Select(ctx, r.db, &rows, query, args...); err != nil {
+	var rows []taskWithAssigned
+	// Use GORM builder with joins for listing tasks
+	dbq := r.db.WithContext(ctx).Table("tasks t").Select("t.id, t.title, t.description, t.due_date, t.status, ut.user_id, t.created_by, t.created_at, t.updated_at").Joins("JOIN user_tasks ut ON ut.task_id = t.id")
+	if query != "" {
+		dbq = dbq.Where(query, args...)
+	}
+	if err := dbq.Scan(&rows).Error; err != nil {
 		return nil, err
 	}
-
 	tasks := make([]domain.Task, 0, len(rows))
 	for _, rrow := range rows {
 		tasks = append(tasks, domain.Task{
@@ -316,98 +297,124 @@ func (r *PostgresRepository) listTasks(ctx context.Context, query string, args .
 }
 
 func (r *PostgresRepository) ListAllTasks(ctx context.Context) ([]domain.Task, error) {
-	return r.listTasks(ctx, taskSelect+" ORDER BY t.created_at DESC")
+	var rows []taskWithAssigned
+	dbq := r.db.WithContext(ctx).Table("tasks t").Select("t.id, t.title, t.description, t.due_date, t.status, ut.user_id, t.created_by, t.created_at, t.updated_at").Joins("JOIN user_tasks ut ON ut.task_id = t.id").Order("t.created_at DESC")
+	if err := dbq.Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	tasks := make([]domain.Task, 0, len(rows))
+	for _, rrow := range rows {
+		tasks = append(tasks, domain.Task{
+			ID:          rrow.ID,
+			Title:       rrow.Title,
+			Description: rrow.Description,
+			DueDate:     rrow.DueDate,
+			Status:      rrow.Status,
+			AssignedTo:  rrow.AssignedTo,
+			CreatedBy:   rrow.CreatedBy,
+			CreatedAt:   rrow.CreatedAt,
+			UpdatedAt:   rrow.UpdatedAt,
+		})
+	}
+	return tasks, nil
 }
 
 func (r *PostgresRepository) ListTasksByExecutor(ctx context.Context, userID uuid.UUID) ([]domain.Task, error) {
-	return r.listTasks(ctx, taskSelect+" WHERE ut.user_id = $1 ORDER BY t.created_at DESC", userID)
+	var rows []taskWithAssigned
+	dbq := r.db.WithContext(ctx).Table("tasks t").Select("t.id, t.title, t.description, t.due_date, t.status, ut.user_id, t.created_by, t.created_at, t.updated_at").Joins("JOIN user_tasks ut ON ut.task_id = t.id").Where("ut.user_id = ?", userID).Order("t.created_at DESC")
+	if err := dbq.Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	tasks := make([]domain.Task, 0, len(rows))
+	for _, rrow := range rows {
+		tasks = append(tasks, domain.Task{
+			ID:          rrow.ID,
+			Title:       rrow.Title,
+			Description: rrow.Description,
+			DueDate:     rrow.DueDate,
+			Status:      rrow.Status,
+			AssignedTo:  rrow.AssignedTo,
+			CreatedBy:   rrow.CreatedBy,
+			CreatedAt:   rrow.CreatedAt,
+			UpdatedAt:   rrow.UpdatedAt,
+		})
+	}
+	return tasks, nil
 }
 
 func (r *PostgresRepository) UpdateTask(ctx context.Context, task domain.Task) (domain.Task, error) {
-	var ret updatedAtRow
-	if err := pgxscan.Get(ctx, r.db, &ret, `
-        UPDATE tasks
-        SET title = $2,
-            description = $3,
-            due_date = $4,
-            updated_at = now()
-        WHERE id = $1
-        RETURNING updated_at`,
-		task.ID,
-		task.Title,
-		task.Description,
-		task.DueDate,
-	); err != nil {
+	res := r.db.WithContext(ctx).Model(&taskModel{}).Where("id = ?", task.ID).Updates(map[string]any{
+		"title":       task.Title,
+		"description": task.Description,
+		"due_date":    task.DueDate,
+		"updated_at":  gorm.Expr("now()"),
+	})
+	if res.Error != nil {
+		return domain.Task{}, mapPostgresError(res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return domain.Task{}, ports.ErrNotFound
+	}
+	var tm taskModel
+	if err := r.db.WithContext(ctx).Select("updated_at").Where("id = ?", task.ID).First(&tm).Error; err != nil {
 		return domain.Task{}, mapPostgresError(err)
 	}
-	task.UpdatedAt = ret.UpdatedAt
+	task.UpdatedAt = tm.UpdatedAt
 	return task, nil
 }
 
 func (r *PostgresRepository) UpdateTaskStatus(ctx context.Context, id uuid.UUID, status domain.TaskStatus) error {
-	tag, err := r.db.Exec(ctx, `
-        UPDATE tasks
-        SET status = $2,
-            updated_at = now()
-        WHERE id = $1`,
-		id,
-		status,
-	)
-	if err != nil {
-		return err
+	res := r.db.WithContext(ctx).Model(&taskModel{}).Where("id = ?", id).Updates(map[string]any{
+		"status":     status,
+		"updated_at": gorm.Expr("now()"),
+	})
+	if res.Error != nil {
+		return res.Error
 	}
-	if tag.RowsAffected() != 1 {
+	if res.RowsAffected == 0 {
 		return ports.ErrNotFound
 	}
 	return nil
 }
 
 func (r *PostgresRepository) DeleteTask(ctx context.Context, id uuid.UUID) error {
-	tag, err := r.db.Exec(ctx, `
-		DELETE FROM tasks WHERE id = $1`, id)
-	if err != nil {
-		return err
+	res := r.db.WithContext(ctx).Delete(&taskModel{}, "id = ?", id)
+	if res.Error != nil {
+		return res.Error
 	}
-	if tag.RowsAffected() != 1 {
+	if res.RowsAffected == 0 {
 		return ports.ErrNotFound
 	}
 	return nil
 }
 
 func (r *PostgresRepository) AddTaskComment(ctx context.Context, comment domain.Comment) (domain.Comment, error) {
-	var created createdCommentRow
-	if err := pgxscan.Get(ctx, r.db, &created, `
-		INSERT INTO task_comments(task_id, user_id, comment)
-		VALUES($1, $2, $3)
-		RETURNING id, created_at`,
-		comment.TaskID,
-		comment.UserID,
-		comment.Comment,
-	); err != nil {
+	cm := taskCommentModel{
+		TaskID:  comment.TaskID,
+		UserID:  comment.UserID,
+		Comment: comment.Comment,
+	}
+	if err := r.db.WithContext(ctx).Create(&cm).Error; err != nil {
 		return domain.Comment{}, mapPostgresError(err)
 	}
-	comment.ID = created.ID
-	comment.CreatedAt = created.CreatedAt
+	comment.ID = cm.ID
+	comment.CreatedAt = cm.CreatedAt
 	return comment, nil
 }
 
 func (r *PostgresRepository) ListTaskComments(ctx context.Context, taskID uuid.UUID) ([]domain.Comment, error) {
-	var rows []commentRow
-	if err := pgxscan.Select(ctx, r.db, &rows, `
-		SELECT id, task_id, user_id, comment, created_at
-		FROM task_comments
-		WHERE task_id = $1
-		ORDER BY created_at`, taskID); err != nil {
+	var cms []taskCommentModel
+	if err := r.db.WithContext(ctx).Where("task_id = ?", taskID).Order("created_at").Find(&cms).Error; err != nil {
 		return nil, mapPostgresError(err)
 	}
-	out := make([]domain.Comment, 0, len(rows))
-	for _, rrow := range rows {
+	out := make([]domain.Comment, 0, len(cms))
+	for _, c := range cms {
 		out = append(out, domain.Comment{
-			ID:        rrow.ID,
-			TaskID:    rrow.TaskID,
-			UserID:    rrow.UserID,
-			Comment:   rrow.Comment,
-			CreatedAt: rrow.CreatedAt,
+			ID:        c.ID,
+			TaskID:    c.TaskID,
+			UserID:    c.UserID,
+			Comment:   c.Comment,
+			CreatedAt: c.CreatedAt,
 		})
 	}
 	return out, nil

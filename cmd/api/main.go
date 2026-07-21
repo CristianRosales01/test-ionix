@@ -1,17 +1,16 @@
 package main
 
 import (
-	"context"
 	"log"
 	"os"
 	"strconv"
 	"time"
 
+	pgdriver "gorm.io/driver/postgres"
+	"gorm.io/gorm"
 	"gov.cl/task-service/internal/adapters/db/postgres"
 	httpadapter "gov.cl/task-service/internal/adapters/http"
 	"gov.cl/task-service/internal/usecase"
-
-	"github.com/jackc/pgx/v4/pgxpool"
 )
 
 func mustEnv(name string) string {
@@ -23,19 +22,16 @@ func mustEnv(name string) string {
 }
 
 func main() {
-	ctx := context.Background()
-
-	db, err := pgxpool.Connect(ctx, mustEnv("DATABASE_URL"))
+	dsn := mustEnv("DATABASE_URL")
+	gormDB, err := gorm.Open(pgdriver.Open(dsn), &gorm.Config{})
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer db.Close()
-
-	conn, err := db.Acquire(ctx)
+	sqlDB, err := gormDB.DB()
 	if err != nil {
 		log.Fatal(err)
 	}
-	conn.Release()
+	defer sqlDB.Close()
 
 	ttlMinutes := 60
 	if value := os.Getenv("JWT_TTL_MINUTES"); value != "" {
@@ -46,7 +42,7 @@ func main() {
 		ttlMinutes = parsed
 	}
 
-	repo := postgres.NewPostgresRepository(db)
+	repo := postgres.NewPostgresRepository(gormDB)
 	uc := usecase.New(repo, repo, repo, mustEnv("JWT_SECRET"), time.Duration(ttlMinutes)*time.Minute)
 
 	handler := httpadapter.NewHandler(uc)
